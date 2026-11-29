@@ -468,8 +468,29 @@ async function extraireRecette(files, suivi) {
   const parts = [...imgs.map(d => ({ inline_data: { mime_type: 'image/jpeg', data: d } })), { text: CONSIGNE }];
   return appelGemini(parts, null, suivi);
 }
+// Instagram et TikTok exigent une connexion : on passe par leurs versions publiques
+// (page d'intégration avec légende, oEmbed), où se trouve le texte de la recette.
+function reseauSocial(url) {
+  try {
+    const u = new URL(url), h = u.hostname.replace(/^(www|m)\./, '');
+    const ig = h === 'instagram.com' && u.pathname.match(/^\/(?:[^/]+\/)?(?:p|reels?|tv)\/([\w-]+)/);
+    if (ig) return { nom: 'Instagram', lien: `https://www.instagram.com/p/${ig[1]}/embed/captioned/` };
+    if (/(^|\.)tiktok\.com$/.test(h)) return { nom: 'TikTok', lien: 'https://www.tiktok.com/oembed?url=' + encodeURIComponent(u.origin + u.pathname) };
+  } catch (e) {}
+  return null;
+}
 async function extraireLien(url, suivi) {
-  const x = await appelGemini([{ text: consigneLien(url) }], [{ url_context: {} }], suivi);
+  const rs = reseauSocial(url);
+  const consigne = rs
+    ? consigneLien(rs.lien).replace('"' + rs.lien + '"', '"' + url + '"')
+      + `\n- c'est une publication ${rs.nom} : la recette est dans la légende (texte de la publication) ; si la légende ne contient pas la recette (« recette en commentaire », vidéo seule), réponds {"erreur":"aucune recette"}.`
+    : consigneLien(url);
+  let x;
+  try { x = await appelGemini([{ text: consigne }], [{ url_context: {} }], suivi); }
+  catch (e) {
+    if (rs && /pas pu lire|Aucune recette|illisible/.test(e.message)) throw new Error(`${rs.nom} n'a pas laissé lire cette publication, ou la recette n'est pas dans la légende. Fais des captures d'écran de la légende (ou de la vidéo) et utilise « Ou des captures d'écran ».`);
+    throw e;
+  }
   x.source = url;
   return x;
 }

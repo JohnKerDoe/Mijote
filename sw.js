@@ -1,4 +1,4 @@
-const V = 'mijote-v4';
+const V = 'mijote-v5';
 const COQUILLE = ['./', './index.html', './manifest.json', './icone-192.png', './icone-512.png'];
 
 self.addEventListener('install', e => {
