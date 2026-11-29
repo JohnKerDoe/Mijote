@@ -461,36 +461,92 @@ async function decouper(file) {
   return morceaux;
 }
 const pause = ms => new Promise(r => setTimeout(r, ms));
-async function extraireRecette(files, suivi) {
-  let imgs = [];
-  for (const f of files) imgs.push(...await decouper(f));
-  imgs = imgs.slice(0, 20);
-  const parts = [...imgs.map(d => ({ inline_data: { mime_type: 'image/jpeg', data: d } })), { text: CONSIGNE }];
-  return appelGemini(parts, null, suivi);
+const consigneVideo = src => `Cette vidéo de cuisine${src ? ' (' + src + ')' : ''} montre une recette. Regarde-la et écoute-la en entier : la recette peut être dite à l'oral, écrite à l'écran, ou seulement montrée. Extrais-la fidèlement, en français (traduis si besoin).
+${FORMAT}
+- quand une quantité est dite ou affichée, reprends-la ; sinon, écris l'ingrédient sans quantité plutôt que d'en inventer une ;
+- les étapes dans l'ordre de la vidéo, avec les temps et températures mentionnés ;
+- source : ${src ? '"' + src + '"' : 'nom du compte ou du créateur s\'il est visible, sinon null'}.`;
+
+const lireBase64 = f => new Promise((ok, ko) => {
+  const fr = new FileReader();
+  fr.onload = () => ok(String(fr.result).split(',')[1]);
+  fr.onerror = () => ko(new Error('Impossible de lire la vidéo sur le téléphone'));
+  fr.readAsDataURL(f);
+});
+const MAX_DIRECT = 70 * 1024 * 1024; // une requête Gemini est limitée à 100 Mo, base64 compris
+
+// Vidéo trop lourde pour un envoi direct : téléversement dans l'espace de fichiers Gemini (gardés 48 h).
+async function televerser(f, suivi) {
+  suivi?.('Envoi de la vidéo à Gemini…');
+  const type = f.type || 'video/mp4';
+  const d = await fetch('https://generativelanguage.googleapis.com/upload/v1beta/files', {
+    method: 'POST',
+    headers: { 'x-goog-api-key': cfg.gemini, 'X-Goog-Upload-Protocol': 'resumable', 'X-Goog-Upload-Command': 'start',
+      'X-Goog-Upload-Header-Content-Length': String(f.size), 'X-Goog-Upload-Header-Content-Type': type, 'content-type': 'application/json' },
+    body: JSON.stringify({ file: { display_name: 'mijote-video' } })
+  }).catch(() => null);
+  const url = d?.headers.get('x-goog-upload-url');
+  if (!url) throw new Error('Vidéo trop lourde (plus de 70 Mo) : raccourcis-la ou fais des captures d\'écran');
+  const r = await fetch(url, { method: 'POST', headers: { 'X-Goog-Upload-Offset': '0', 'X-Goog-Upload-Command': 'upload, finalize' }, body: f });
+  if (!r.ok) throw new Error('Envoi de la vidéo à Gemini impossible (' + r.status + ')');
+  let fichier = (await r.json()).file;
+  for (let k = 0; fichier.state === 'PROCESSING' && k < 60; k++) {
+    suivi?.('Gemini prépare la vidéo…');
+    await pause(3000);
+    fichier = await (await fetch(`https://generativelanguage.googleapis.com/v1beta/${fichier.name}`, { headers: { 'x-goog-api-key': cfg.gemini } })).json();
+  }
+  if (fichier.state !== 'ACTIVE') throw new Error('Gemini n\'a pas réussi à préparer la vidéo');
+  return { file_data: { mime_type: type, file_uri: fichier.uri } };
 }
-// Instagram et TikTok exigent une connexion : on passe par leurs versions publiques
-// (page d'intégration avec légende, oEmbed), où se trouve le texte de la recette.
-function reseauSocial(url) {
+
+async function extraireRecette(files, suivi) {
+  const video = files.find(f => /^video\//.test(f.type));
+  const images = files.filter(f => !/^video\//.test(f.type));
+  let imgs = [];
+  for (const f of images) imgs.push(...await decouper(f));
+  imgs = imgs.slice(0, video ? 6 : 20);
+  const partsImg = imgs.map(d => ({ inline_data: { mime_type: 'image/jpeg', data: d } }));
+  if (!video) return appelGemini([...partsImg, { text: CONSIGNE }], null, suivi);
+  const partVideo = video.size <= MAX_DIRECT
+    ? { inline_data: { mime_type: video.type || 'video/mp4', data: await lireBase64(video) } }
+    : await televerser(video, suivi);
+  suivi?.('Gemini regarde la vidéo, 20 secondes à 1 minute…');
+  return appelGemini([partVideo, ...partsImg, { text: consigneVideo(null) + (partsImg.length ? '\n- les images jointes complètent la vidéo (légende, liste d\'ingrédients).' : '') }], null, suivi);
+}
+
+// YouTube : Gemini sait regarder directement une vidéo publique à partir de son lien.
+function lienYouTube(url) {
   try {
-    const u = new URL(url), h = u.hostname.replace(/^(www|m)\./, '');
-    const ig = h === 'instagram.com' && u.pathname.match(/^\/(?:[^/]+\/)?(?:p|reels?|tv)\/([\w-]+)/);
-    if (ig) return { nom: 'Instagram', lien: `https://www.instagram.com/p/${ig[1]}/embed/captioned/` };
-    if (/(^|\.)tiktok\.com$/.test(h)) return { nom: 'TikTok', lien: 'https://www.tiktok.com/oembed?url=' + encodeURIComponent(u.origin + u.pathname) };
-  } catch (e) {}
-  return null;
+    const u = new URL(url), h = u.hostname.replace(/^(www|m|music)\./, '');
+    let id = null;
+    if (h === 'youtu.be') id = u.pathname.slice(1);
+    else if (h === 'youtube.com') id = u.searchParams.get('v') || (u.pathname.match(/^\/(?:shorts|live|embed)\/([\w-]+)/) || [])[1];
+    return id ? 'https://www.youtube.com/watch?v=' + id.split('/')[0] : null;
+  } catch (e) { return null; }
+}
+// Instagram, TikTok, Facebook… exigent une connexion : la vidéo doit venir du téléphone.
+const RESEAUX = { 'instagram.com': 'Instagram', 'tiktok.com': 'TikTok', 'facebook.com': 'Facebook', 'fb.watch': 'Facebook', 'pinterest.com': 'Pinterest', 'pin.it': 'Pinterest' };
+function reseauFerme(url) {
+  try {
+    const h = new URL(url).hostname.replace(/^(www|m|vm|vt)\./, '');
+    const k = Object.keys(RESEAUX).find(d => h === d || h.endsWith('.' + d));
+    return k ? RESEAUX[k] : null;
+  } catch (e) { return null; }
 }
 async function extraireLien(url, suivi) {
-  const rs = reseauSocial(url);
-  const consigne = rs
-    ? consigneLien(rs.lien).replace('"' + rs.lien + '"', '"' + url + '"')
-      + `\n- c'est une publication ${rs.nom} : la recette est dans la légende (texte de la publication) ; si la légende ne contient pas la recette (« recette en commentaire », vidéo seule), réponds {"erreur":"aucune recette"}.`
-    : consigneLien(url);
-  let x;
-  try { x = await appelGemini([{ text: consigne }], [{ url_context: {} }], suivi); }
-  catch (e) {
-    if (rs && /pas pu lire|Aucune recette|illisible/.test(e.message)) throw new Error(`${rs.nom} n'a pas laissé lire cette publication, ou la recette n'est pas dans la légende. Fais des captures d'écran de la légende (ou de la vidéo) et utilise « Ou des captures d'écran ».`);
-    throw e;
+  const yt = lienYouTube(url);
+  if (yt) {
+    suivi?.('Gemini regarde la vidéo YouTube, 20 secondes à 1 minute…');
+    const x = await appelGemini([{ file_data: { file_uri: yt } }, { text: consigneVideo(url) }], null, suivi);
+    x.source = url;
+    return x;
   }
+  const rs = reseauFerme(url);
+  if (rs) {
+    LS.set('mijote.lienReseau', { url, t: Date.now() });
+    throw new Error(`${rs} ne laisse pas lire ses publications sans être connecté. Dans ${rs}, télécharge la vidéo (menu ⋯ ou Partager → Télécharger), puis partage-la vers Mijote ou choisis-la avec « Ou une vidéo, des captures ». Le lien sera gardé comme source.`);
+  }
+  const x = await appelGemini([{ text: consigneLien(url) }], [{ url_context: {} }], suivi);
   x.source = url;
   return x;
 }
@@ -552,13 +608,18 @@ async function preRemplir(quoi) {
   const boutons = [$('label[for=fichiers]'), $('#lire')];
   const suivi = t => { const e = $('#etatCapture'); if (e) e.textContent = t; };
   const n = quoi.fichiers?.length;
-  st.textContent = quoi.fichiers ? `Lecture ${n > 1 ? 'des ' + n + ' captures' : 'de la capture'} en cours, 10 à 30 secondes…`
+  const avecVideo = quoi.fichiers?.some(f => /^video\//.test(f.type));
+  st.textContent = avecVideo ? 'Préparation de la vidéo…'
+    : quoi.fichiers ? `Lecture ${n > 1 ? 'des ' + n + ' captures' : 'de la capture'} en cours, 10 à 30 secondes…`
     : quoi.lien ? `Lecture de la page ${new URL(quoi.lien).hostname.replace(/^www\./, '')}, 10 à 30 secondes…`
     : 'Lecture du texte en cours, quelques secondes…';
   boutons.forEach(b => b?.classList.add('occupe'));
   try {
     const x = quoi.fichiers ? await extraireRecette(quoi.fichiers, suivi)
       : quoi.lien ? await extraireLien(quoi.lien, suivi) : await extraireTexte(quoi.texte, suivi);
+    // Lien Instagram/TikTok collé juste avant la vidéo : il devient la source.
+    const lr = LS.get('mijote.lienReseau', null);
+    if (quoi.fichiers && lr && Date.now() - lr.t < 3600000) { x.source = lr.url; LS.set('mijote.lienReseau', null); }
     const f = $('#f'); if (!f) return;
     const mettre = (n, v) => {
       if (v == null || v === '' || (Array.isArray(v) && !v.length)) return;
@@ -585,7 +646,7 @@ async function chargerPartage() {
         const t = await r.json();
         textePartage = [t.title, t.text, t.url].filter(Boolean).join('\n');
       } else {
-        const b = await r.blob(); fs.push(new File([b], 'capture.jpg', { type: b.type }));
+        const b = await r.blob(); fs.push(new File([b], 'partage', { type: b.type }));
       }
       await c.delete(k);
     }
@@ -722,9 +783,9 @@ function vueEdition(id) {
         <input id="saisie" type="text"placeholder="Coller un lien ou le texte d'une recette" autocomplete="off" aria-label="Lien ou texte de la recette" enterkeyhint="go">
         <button class="btn" type="button" id="lire">Remplir</button>
       </div>
-      <label class="btn second" for="fichiers">Ou des captures d'écran</label>
-      <input type="file" id="fichiers" accept="image/*" multiple hidden>
-      <p class="meta" id="etatCapture">Un lien de site de cuisine, du texte copié, ou plusieurs captures pour une même recette.</p>
+      <label class="btn second" for="fichiers">Ou une vidéo, des captures d'écran</label>
+      <input type="file" id="fichiers" accept="image/*,video/*" multiple hidden>
+      <p class="meta" id="etatCapture">Un lien de site ou de vidéo YouTube, du texte copié, une vidéo téléchargée d'Instagram ou TikTok, ou des captures.</p>
     </div>
     <form id="f" novalidate>
       <label>Titre<input name="titre" autocomplete="off"></label>

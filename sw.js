@@ -1,4 +1,4 @@
-const V = 'mijote-v5';
+const V = 'mijote-v6';
 const COQUILLE = ['./', './index.html', './manifest.json', './icone-192.png', './icone-512.png'];
 
 self.addEventListener('install', e => {
@@ -56,7 +56,7 @@ async function recevoirPartage(req) {
   for (const k of await c.keys()) await c.delete(k);
   let i = 0;
   for (const f of fichiers) {
-    await c.put(new Request('./partage/' + (i++)), new Response(f, { headers: { 'content-type': f.type || 'image/jpeg' } }));
+    await c.put(new Request('./partage/' + (i++)), new Response(f, { headers: { 'content-type': f.type || 'application/octet-stream' } }));
   }
   // Lien ou texte partagé depuis le navigateur, Instagram, Marmiton…
   const texte = { title: fd.get('title') || '', text: fd.get('text') || '', url: fd.get('url') || '' };
