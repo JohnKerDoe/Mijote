@@ -117,6 +117,9 @@ textarea{resize:vertical; line-height:1.5}
 .actions{display:flex; flex-wrap:wrap; gap:10px; margin-top:24px}
 .capture{margin:8px 0 6px; padding:16px; border:1.5px dashed var(--basilic); border-radius:18px; background:var(--basilic-clair)}
 .capture .btn{width:100%; margin:0; cursor:pointer}
+.capture .lien{display:flex; gap:8px; margin-bottom:10px}
+.capture .lien input{flex:1; min-width:0; padding:12px 14px; border:1.5px solid var(--trait); border-radius:999px; background:var(--surface)}
+.capture .lien .btn{width:auto; flex:none}
 .capture .meta{margin-top:10px}
 .occupe{pointer-events:none; opacity:.6}
 .occupe::after{content:""; width:16px; height:16px; border:2.5px solid currentColor; border-right-color:transparent; border-radius:50%; animation:tourne .8s linear infinite}
@@ -211,6 +214,7 @@ const portionsVues = {};
 const etapeVue = {};
 const cochesVue = {};
 let fichiersPartages = null;
+let textePartage = null;
 let etatSynchro = '';
 let navInterne = false;
 let scrollListe = 0;
@@ -415,17 +419,31 @@ document.addEventListener('visibilitychange', () => {
 });
 
 /* ---------- Lecture des captures par Gemini ---------- */
-const CONSIGNE = `Ces captures d'écran montrent une même recette, parfois sur plusieurs images qui se suivent ou se chevauchent. Extrais-la fidèlement, en français.
-Réponds uniquement avec un objet JSON, sans aucun texte autour, de cette forme :
+const FORMAT = `Réponds uniquement avec un objet JSON, sans aucun texte autour, de cette forme :
 {"titre":"","portions":4,"tempsPrep":15,"tempsCuisson":30,"ingredients":["200 g de farine"],"etapes":["..."],"tags":["dessert"],"source":null}
 Règles :
 - une entrée par ingrédient, la quantité en chiffres au début quand il y en a une (« 2 oeufs », pas « deux oeufs ») ; si la recette a des sous-parties, ajoute une entrée titre qui finit par « : » (« Pour la sauce : ») ;
 - une entrée par étape, sans numéro, avec les temps de cuisson écrits en chiffres (« 20 min ») ;
 - temps en minutes, portions en nombre, ou null si absent ;
 - 1 à 4 tags courts en minuscules (type de plat, ingrédient principal) ;
+- n'invente rien qui ne figure pas dans la recette ;
+- s'il n'y a aucune recette, réponds {"erreur":"aucune recette"}.`;
+const CONSIGNE = `Ces captures d'écran montrent une même recette, parfois sur plusieurs images qui se suivent ou se chevauchent. Extrais-la fidèlement, en français.
+${FORMAT}
 - source : nom du site, du compte ou du livre s'il est visible, sinon null ;
-- supprime les doublons dus au chevauchement des captures ;
-- n'invente rien qui ne figure pas sur les images.`;
+- supprime les doublons dus au chevauchement des captures.`;
+const consigneLien = url => `Lis la page ${url} et extrais la recette qu'elle contient, fidèlement, en français (traduis si besoin). Ignore les commentaires, publicités et recettes suggérées.
+${FORMAT}
+- source : "${url}" ;
+- si tu ne peux pas ouvrir la page, réponds {"erreur":"page illisible"}.`;
+const consigneTexte = t => `Voici le texte d'une recette (copié d'un site, d'un réseau social ou d'un message). Extrais-la fidèlement, en français.
+${FORMAT}
+- source : nom du site, du compte ou du livre s'il est mentionné, sinon null.
+
+Texte :
+"""
+${t.slice(0, 30000)}
+"""`;
 
 async function decouper(file) {
   const bmp = await createImageBitmap(file);
@@ -448,6 +466,16 @@ async function extraireRecette(files, suivi) {
   for (const f of files) imgs.push(...await decouper(f));
   imgs = imgs.slice(0, 20);
   const parts = [...imgs.map(d => ({ inline_data: { mime_type: 'image/jpeg', data: d } })), { text: CONSIGNE }];
+  return appelGemini(parts, null, suivi);
+}
+async function extraireLien(url, suivi) {
+  const x = await appelGemini([{ text: consigneLien(url) }], [{ url_context: {} }], suivi);
+  x.source = url;
+  return x;
+}
+const extraireTexte = (t, suivi) => appelGemini([{ text: consigneTexte(t) }], null, suivi);
+
+async function appelGemini(parts, outils, suivi) {
   const principal = (cfg.modeleGemini || 'gemini-flash-latest').replace(/^models\//, '');
   const modeles = [...new Set([principal, 'gemini-flash-lite-latest'])];
   let derniere = '';
@@ -458,7 +486,10 @@ async function extraireRecette(files, suivi) {
       const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modele)}:generateContent`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-goog-api-key': cfg.gemini },
-        body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: { responseMimeType: 'application/json', temperature: 0.1 } })
+        // Le mode JSON strict n'est pas accepté avec la lecture de pages : on extrait alors le JSON du texte.
+        body: JSON.stringify(outils
+          ? { contents: [{ role: 'user', parts }], tools: outils, generationConfig: { temperature: 0.1 } }
+          : { contents: [{ role: 'user', parts }], generationConfig: { responseMimeType: 'application/json', temperature: 0.1 } })
       }).catch(() => null);
       if (!r) throw new Error('Pas de connexion internet');
       const j = await r.json().catch(() => ({}));
@@ -472,42 +503,71 @@ async function extraireRecette(files, suivi) {
       if (!cand) throw new Error('Gemini n\'a rien renvoyé' + (j.promptFeedback?.blockReason ? ' (contenu bloqué)' : ''));
       const txt = (cand.content?.parts || []).map(p => p.thought ? '' : (p.text || '')).join('');
       const m = txt.match(/\{[\s\S]*\}/);
-      if (!m) throw new Error('Aucune recette repérée sur ces captures');
-      return JSON.parse(m[0]);
+      let x = null;
+      try { x = m && JSON.parse(m[0]); } catch (e) {}
+      if (!x || x.erreur === 'page illisible') throw new Error(outils
+        ? 'Gemini n\'a pas pu lire cette page (site protégé ou réservé aux abonnés). Copie le texte de la recette et colle-le ici à la place.'
+        : 'Gemini a renvoyé une réponse illisible : réessaie');
+      if (x.erreur || !x.titre && !(x.ingredients || []).length) throw new Error('Aucune recette repérée');
+      return x;
     }
   }
   throw new Error(derniere || 'La lecture a échoué');
 }
-let derniersFichiers = null;
-async function preRemplir(files) {
-  const st = $('#etatCapture'), lab = $('label[for=fichiers]');
-  if (!files.length || !st) return;
+// Un texte collé ou partagé est traité comme un lien s'il ne contient guère plus qu'une adresse.
+function analyserSaisie(s) {
+  s = String(s || '').trim();
+  const u = s.match(/https?:\/\/[^\s<>"']+/i);
+  if (u && s.replace(u[0], '').trim().length < 200) return { lien: u[0].replace(/[).,;!?»]+$/, '') };
+  return s ? { texte: s } : null;
+}
+let derniereLecture = null;
+async function preRemplir(quoi) {
+  if (Array.isArray(quoi)) quoi = quoi.length ? { fichiers: quoi } : null;
+  const st = $('#etatCapture');
+  if (!quoi || !st) return;
   if (!cfg.gemini) { st.innerHTML = 'Ajoute d\'abord ta clé Gemini dans les <a href="#/reglages">réglages</a>.'; return; }
-  derniersFichiers = files;
-  st.textContent = `Lecture ${files.length > 1 ? 'des ' + files.length + ' captures' : 'de la capture'} en cours, 10 à 30 secondes…`;
-  lab.classList.add('occupe');
+  derniereLecture = quoi;
+  const boutons = [$('label[for=fichiers]'), $('#lire')];
+  const suivi = t => { const e = $('#etatCapture'); if (e) e.textContent = t; };
+  const n = quoi.fichiers?.length;
+  st.textContent = quoi.fichiers ? `Lecture ${n > 1 ? 'des ' + n + ' captures' : 'de la capture'} en cours, 10 à 30 secondes…`
+    : quoi.lien ? `Lecture de la page ${new URL(quoi.lien).hostname.replace(/^www\./, '')}, 10 à 30 secondes…`
+    : 'Lecture du texte en cours, quelques secondes…';
+  boutons.forEach(b => b?.classList.add('occupe'));
   try {
-    const x = await extraireRecette(files, t => { const e = $('#etatCapture'); if (e) e.textContent = t; });
+    const x = quoi.fichiers ? await extraireRecette(quoi.fichiers, suivi)
+      : quoi.lien ? await extraireLien(quoi.lien, suivi) : await extraireTexte(quoi.texte, suivi);
     const f = $('#f'); if (!f) return;
     const mettre = (n, v) => {
       if (v == null || v === '' || (Array.isArray(v) && !v.length)) return;
       f.elements[n].value = Array.isArray(v) ? v.join(n === 'tags' ? ', ' : '\n') : v;
     };
     ['titre', 'portions', 'tempsPrep', 'tempsCuisson', 'ingredients', 'etapes', 'tags', 'source'].forEach(n => mettre(n, x[n]));
+    const saisie = $('#saisie'); if (saisie) saisie.value = '';
     $('#etatCapture').textContent = 'Recette pré-remplie : relis-la puis enregistre.';
   } catch (e) {
     const el = $('#etatCapture'); if (!el) return;
-    el.innerHTML = esc(e.message || 'La lecture a échoué.') + ' <button class="btn second petit" id="reessayer" style="margin-top:10px">Réessayer avec les mêmes captures</button>';
-    $('#reessayer').onclick = () => preRemplir(derniersFichiers);
+    el.innerHTML = esc(e.message || 'La lecture a échoué.') + ' <button class="btn second petit" id="reessayer" style="margin-top:10px">Réessayer</button>';
+    $('#reessayer').onclick = () => preRemplir(derniereLecture);
   } finally {
-    $('label[for=fichiers]')?.classList.remove('occupe');
+    [$('label[for=fichiers]'), $('#lire')].forEach(b => b?.classList.remove('occupe'));
   }
 }
 async function chargerPartage() {
   try {
     const c = await caches.open('partage');
     const ks = await c.keys(); const fs = [];
-    for (const k of ks) { const r = await c.match(k); const b = await r.blob(); fs.push(new File([b], 'capture.jpg', { type: b.type })); await c.delete(k); }
+    for (const k of ks) {
+      const r = await c.match(k);
+      if (k.url.endsWith('/texte')) {
+        const t = await r.json();
+        textePartage = [t.title, t.text, t.url].filter(Boolean).join('\n');
+      } else {
+        const b = await r.blob(); fs.push(new File([b], 'capture.jpg', { type: b.type }));
+      }
+      await c.delete(k);
+    }
     if (fs.length) fichiersPartages = fs;
   } catch (e) {}
 }
@@ -637,9 +697,13 @@ function vueEdition(id) {
   $('#app').innerHTML = `
     <header class="barre"><button class="icone" id="annuler" aria-label="Annuler">✕</button><h1 class="esp" style="font-size:1.6rem">${r ? 'Modifier la recette' : 'Nouvelle recette'}</h1></header>
     <div class="capture">
-      <label class="btn second" for="fichiers">Pré-remplir avec des captures d'écran</label>
+      <div class="lien">
+        <input id="saisie" type="text"placeholder="Coller un lien ou le texte d'une recette" autocomplete="off" aria-label="Lien ou texte de la recette" enterkeyhint="go">
+        <button class="btn" type="button" id="lire">Remplir</button>
+      </div>
+      <label class="btn second" for="fichiers">Ou des captures d'écran</label>
       <input type="file" id="fichiers" accept="image/*" multiple hidden>
-      <p class="meta" id="etatCapture">Tu peux en choisir plusieurs pour une même recette.</p>
+      <p class="meta" id="etatCapture">Un lien de site de cuisine, du texte copié, ou plusieurs captures pour une même recette.</p>
     </div>
     <form id="f" novalidate>
       <label>Titre<input name="titre" autocomplete="off"></label>
@@ -669,6 +733,18 @@ function vueEdition(id) {
   f.elements.source.value = v.source || '';
   $('#annuler').onclick = retour;
   $('#fichiers').onchange = e => { preRemplir([...e.target.files]); e.target.value = ''; };
+  const lireSaisie = () => {
+    const q = analyserSaisie($('#saisie').value);
+    if (!q) { $('#saisie').focus(); return; }
+    preRemplir(q);
+  };
+  $('#lire').onclick = lireSaisie;
+  $('#saisie').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); lireSaisie(); } });
+  // Coller un long texte : un champ d'une ligne le couperait, on passe directement à la lecture.
+  $('#saisie').addEventListener('paste', e => {
+    const t = e.clipboardData?.getData('text') || '';
+    if (t.includes('\n')) { e.preventDefault(); $('#saisie').value = t.slice(0, 80) + '…'; preRemplir(analyserSaisie(t)); }
+  });
   f.onsubmit = e => {
     e.preventDefault();
     const el = f.elements;
@@ -696,6 +772,12 @@ function vueEdition(id) {
     location.replace('#/');
   });
   if (fichiersPartages) { const fs = fichiersPartages; fichiersPartages = null; preRemplir(fs); }
+  else if (textePartage) {
+    const t = textePartage; textePartage = null;
+    const q = analyserSaisie(t);
+    if (q?.lien) $('#saisie').value = q.lien;
+    preRemplir(q);
+  }
 }
 
 /* ---------- Vue : mode cuisine ---------- */
